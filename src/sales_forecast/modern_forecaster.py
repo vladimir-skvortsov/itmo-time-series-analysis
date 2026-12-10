@@ -44,15 +44,12 @@ class ModernSalesForecaster(SalesForecaster):
         lgbm_val_size: int = 90,
         random_state: int = 42,
     ) -> None:
-        baselines = (
-            list(baseline_models)
-            if baseline_models is not None
-            else ["seasonal_naive"]
-        )
-        if not baselines:
-            # parent requires at least one classical factory; seasonal naive
-            # is cheap and useful as a MASE reference in the report
-            baselines = ["seasonal_naive"]
+        if baseline_models is None:
+            baselines: Mapping[str, ModelFactory] | list[str] = ["seasonal_naive"]
+        elif isinstance(baseline_models, Mapping):
+            baselines = dict(baseline_models) or ["seasonal_naive"]
+        else:
+            baselines = list(baseline_models) or ["seasonal_naive"]
         super().__init__(
             store_id=store_id,
             data_dir=data_dir,
