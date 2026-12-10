@@ -99,6 +99,10 @@ class ForecastModel(ABC):
     ) -> pd.Series:
         if not self.is_fitted:
             raise RuntimeError("model is not fitted")
+        if self._y_train is None:
+            raise RuntimeError(
+                "loaded model has no training history; use predict_from_history()"
+            )
         if horizon < 1:
             raise ValueError("horizon must be >= 1")
         index = future_index(self._y_train.index, horizon)
@@ -218,6 +222,15 @@ class SarimaModel(ForecastModel):
         self.selected_order_: tuple | None = None
         self.selected_seasonal_order_: tuple | None = None
         self.aic_table_: dict[tuple, float] = {}
+        self._params: np.ndarray | None = None
+
+    @property
+    def is_fitted(self) -> bool:
+        return (
+            self._y_train is not None
+            or self._params is not None
+            or self._constant is not None
+        )
 
     def _fit(self, y: pd.Series, exog: pd.DataFrame | None) -> None:
         if self.train_window is not None:
@@ -231,9 +244,82 @@ class SarimaModel(ForecastModel):
         self.selected_order_ = order
         self.selected_seasonal_order_ = seasonal
         self._result = self._fit_one(y, order, seasonal)
+        self._params = np.asarray(self._result.params, dtype=float)
 
     def _predict(self, horizon: int, exog: pd.DataFrame | None) -> np.ndarray:
         return self._result.get_forecast(horizon).predicted_mean.to_numpy()
+
+    def predict_from_history(self, y: pd.Series, horizon: int) -> pd.Series:
+        """Forecast ``horizon`` steps ahead from ``y`` using saved parameters."""
+        if not self.is_fitted:
+            raise RuntimeError("model is not fitted")
+        if horizon < 1:
+            raise ValueError("horizon must be >= 1")
+        y = _validate_series(y)
+        if self.train_window is not None:
+            y = y.iloc[-self.train_window:]
+        index = future_index(y.index, horizon)
+        if y.nunique() <= 1:
+            values = np.full(horizon, float(y.iloc[0]))
+        elif self._params is None:
+            values = np.full(horizon, float(y.iloc[-1]))
+        else:
+            if len(y) < 3 * self.season_length:
+                raise ValueError("need at least three seasons to forecast with SARIMA")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                model = SARIMAX(
+                    y,
+                    order=self.selected_order_,
+                    seasonal_order=(
+                        *self.selected_seasonal_order_,
+                        self.season_length,
+                    ),
+                    enforce_stationarity=False,
+                    enforce_invertibility=False,
+                )
+                filtered = model.filter(self._params)
+                values = filtered.get_forecast(horizon).predicted_mean.to_numpy()
+        return pd.Series(np.asarray(values, dtype=float), index=index, name=self.name)
+
+    def to_state(self) -> dict:
+        """Serialize fitted parameters into a JSON-compatible dictionary."""
+        if not self.is_fitted:
+            raise RuntimeError("model is not fitted")
+        return {
+            "season_length": self.season_length,
+            "order": list(self.selected_order_) if self.selected_order_ else None,
+            "seasonal_order": (
+                list(self.selected_seasonal_order_)
+                if self.selected_seasonal_order_
+                else None
+            ),
+            "train_window": self.train_window,
+            "params": self._params.tolist() if self._params is not None else None,
+            "constant": self._constant,
+        }
+
+    @classmethod
+    def from_state(cls, state: dict) -> "SarimaModel":
+        """Restore a fitted model from :meth:`to_state` without retraining."""
+        order = tuple(state["order"]) if state.get("order") is not None else None
+        seasonal = (
+            tuple(state["seasonal_order"])
+            if state.get("seasonal_order") is not None
+            else None
+        )
+        model = cls(
+            season_length=int(state["season_length"]),
+            order=order,
+            seasonal_order=seasonal,
+            train_window=state.get("train_window"),
+        )
+        model.selected_order_ = order
+        model.selected_seasonal_order_ = seasonal
+        params = state.get("params")
+        model._params = np.asarray(params, dtype=float) if params is not None else None
+        model._constant = state.get("constant")
+        return model
 
     def _fit_one(self, y: pd.Series, order: tuple, seasonal: tuple):
         with warnings.catch_warnings():
