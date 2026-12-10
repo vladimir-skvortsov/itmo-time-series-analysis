@@ -1,6 +1,7 @@
 """Time-series forecasting of retail item sales (classical + LightGBM)."""
 
 from .boosting import LightGBMGlobalModel
+from .final_forecaster import FinalSalesForecaster
 from .forecaster import HORIZONS, SalesForecaster
 from .modern_forecaster import ModernSalesForecaster
 from .models import (
@@ -16,6 +17,7 @@ from .models import (
 __all__ = [
     "DEFAULT_MODELS",
     "HORIZONS",
+    "FinalSalesForecaster",
     "ForecastModel",
     "HoltWintersModel",
     "LightGBMGlobalModel",
