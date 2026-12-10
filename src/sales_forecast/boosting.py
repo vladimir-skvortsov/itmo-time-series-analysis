@@ -159,36 +159,73 @@ class LightGBMGlobalModel:
         horizon: int,
         future_exog: pd.DataFrame,
         future_prices: pd.DataFrame,
+        history: pd.DataFrame | None = None,
     ) -> pd.DataFrame:
-        """Recursive multi-step forecast for all items."""
+        """Recursive multi-step forecast for all items.
+
+        When ``history`` is provided, forecasts start after ``history.index[-1]``
+        using ``history`` for lag and rolling features instead of stored training
+        history. This allows inference on arbitrary datasets without retraining.
+        """
         if not self.is_fitted:
             raise RuntimeError("model is not fitted")
         if horizon < 1:
             raise ValueError("horizon must be >= 1")
         if len(future_exog) < horizon or len(future_prices) < horizon:
             raise ValueError("future exog/prices must cover the horizon")
-        if list(future_prices.columns) != self.items_:
-            raise ValueError("future_prices columns must match training items")
-        if list(future_exog.columns) != self.exog_columns_:
-            raise ValueError("future_exog columns must match training exog")
 
-        index = future_index(self.history_.index, horizon)
+        if history is None:
+            if self.history_ is None:
+                raise RuntimeError(
+                    "model has no stored history; pass history explicitly"
+                )
+            base_history = self.history_
+            items = list(self.items_)
+            if list(future_prices.columns) != items:
+                raise ValueError("future_prices columns must match training items")
+            if list(future_exog.columns) != self.exog_columns_:
+                raise ValueError("future_exog columns must match training exog")
+        else:
+            if not isinstance(history.index, pd.DatetimeIndex):
+                raise TypeError("history must have a DatetimeIndex")
+            if history.isna().any().any():
+                raise ValueError("history must not contain NaN")
+            needed = max_history(self.lags, self.windows)
+            if len(history) < needed:
+                raise ValueError(
+                    f"need at least {needed} history points, got {len(history)}"
+                )
+            base_history = history.astype(float)
+            items = list(base_history.columns)
+            missing_items = set(items) - set(future_prices.columns)
+            if missing_items:
+                raise ValueError(
+                    f"future_prices missing columns {sorted(missing_items)}"
+                )
+            missing_exog = set(self.exog_columns_) - set(future_exog.columns)
+            if missing_exog:
+                raise ValueError(
+                    f"future_exog missing columns {sorted(missing_exog)}"
+                )
+            future_prices = future_prices[items]
+            future_exog = future_exog[self.exog_columns_]
+
+        index = future_index(base_history.index, horizon)
         if not future_exog.index[:horizon].equals(index):
-            # allow any index as long as length matches; reindex to expected dates
             future_exog = future_exog.reindex(index)
             future_prices = future_prices.reindex(index)
             if future_exog.isna().any().any() or future_prices.isna().any().any():
                 raise ValueError("future exog/prices are missing for forecast dates")
 
-        history = {
-            item: self.history_[item].astype(float).tolist() for item in self.items_
+        history_buf = {
+            item: base_history[item].astype(float).tolist() for item in items
         }
         rows = []
         for date in index:
             day_pred: dict[str, float] = {}
             feature_rows = []
-            for item in self.items_:
-                hist = pd.Series(history[item])
+            for item in items:
+                hist = pd.Series(history_buf[item])
                 features = row_features_from_history(
                     hist,
                     date,
@@ -206,14 +243,63 @@ class LightGBMGlobalModel:
             preds = self.model_.predict(
                 design, num_iteration=self.best_iteration_
             )
-            for item, value in zip(self.items_, preds):
+            for item, value in zip(items, preds):
                 value = float(max(value, 0.0))
                 day_pred[item] = value
-                history[item].append(value)
+                history_buf[item].append(value)
             rows.append(day_pred)
-        forecast = pd.DataFrame(rows, index=index)[self.items_]
+        forecast = pd.DataFrame(rows, index=index)[items]
         forecast.index.freq = "D"
         return forecast
+
+    def to_state(self) -> dict[str, Any]:
+        """Serialize booster and metadata into a JSON-compatible dictionary."""
+        if not self.is_fitted:
+            raise RuntimeError("model is not fitted")
+        importance = (
+            self.feature_importance_.to_dict()
+            if self.feature_importance_ is not None
+            else None
+        )
+        return {
+            "model_str": self.model_.model_to_string(),
+            "lags": list(self.lags),
+            "windows": list(self.windows),
+            "params": dict(self.params),
+            "num_boost_round": self.num_boost_round,
+            "early_stopping_rounds": self.early_stopping_rounds,
+            "val_size": self.val_size,
+            "random_state": self.random_state,
+            "feature_names": list(self.feature_names_),
+            "items": list(self.items_),
+            "exog_columns": list(self.exog_columns_),
+            "best_iteration": self.best_iteration_,
+            "feature_importance": importance,
+        }
+
+    @classmethod
+    def from_state(cls, state: dict[str, Any]) -> "LightGBMGlobalModel":
+        """Restore a fitted model from :meth:`to_state` without retraining."""
+        model = cls(
+            lags=state["lags"],
+            windows=state["windows"],
+            params=state.get("params"),
+            num_boost_round=int(state["num_boost_round"]),
+            early_stopping_rounds=int(state["early_stopping_rounds"]),
+            val_size=int(state["val_size"]),
+            random_state=int(state["random_state"]),
+        )
+        model.model_ = lgb.Booster(model_str=state["model_str"])
+        model.feature_names_ = list(state["feature_names"])
+        model.items_ = list(state["items"])
+        model.exog_columns_ = list(state["exog_columns"])
+        model.best_iteration_ = state.get("best_iteration")
+        importance = state.get("feature_importance")
+        if importance is not None:
+            model.feature_importance_ = pd.Series(
+                importance, name="gain", dtype=float
+            ).sort_values(ascending=False)
+        return model
 
     def _design(self, panel: pd.DataFrame) -> pd.DataFrame:
         design = panel[self.feature_names_].copy()
